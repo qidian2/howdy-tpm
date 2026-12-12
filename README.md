@@ -104,31 +104,41 @@ make
 sudo make install
 ```
 
-Installs `pam_howdy_tpm.so` to `/usr/lib/security/` and `howdy-tpm-enroll` to
-`/usr/bin/`. **Installing does nothing on its own** — the module is inert until
-you add it to a PAM stack.
+Installs `pam_howdy_tpm.so` to `/usr/lib/security/`, `howdy-tpm-enroll` and
+`howdy-tpm` to `/usr/bin/`, and creates `/etc/howdy-tpm/users/` (`0700`).
+**Installing does nothing on its own** — the module is inert until you add it to
+a PAM stack.
 
 ## Enrol a secret
 
+Each user gets an independent TPM-sealed credential keyed by numeric UID:
+`/etc/howdy-tpm/users/<uid>.cred` (`root:root 600`) with credential name
+`howdy-tpm-<uid>`.
+
 ```bash
-sudo howdy-tpm-enroll
+sudo howdy-tpm-enroll -u alice           # enrol by username
+sudo howdy-tpm-enroll -U 1000            # or by numeric UID
 ```
+
+`-u` / `--user` accepts a username and `-U` / `--uid` accepts a numeric UID;
+they cannot be combined. If neither is passed, it defaults to non-root
+`$SUDO_USER`.
 
 Prompts twice, hidden. The secret goes straight to `systemd-creds` — never to a
-file, never into argv, never into shell history. Sealed to
-`/etc/howdy-tpm/secret.cred`, `root:root 600`, and read back before success is
-reported.
+file, never into argv, never into shell history — and is read back before
+success is reported.
 
 ```bash
-sudo howdy-tpm-enroll --show      # status; never prints the secret
-sudo howdy-tpm-enroll --remove    # delete it; PAM falls back to prompting
-sudo howdy-tpm-enroll --pcrs 7    # additionally bind to Secure Boot state
+sudo howdy-tpm-enroll --list             # all enrolled users (never prints secrets)
+sudo howdy-tpm-enroll --show -u alice    # status for alice
+sudo howdy-tpm-enroll --remove -u alice  # delete alice's blob; PAM falls back to prompting
+sudo howdy-tpm-enroll -u alice --pcrs 7  # additionally bind to Secure Boot state
 ```
 
-Multiple secrets are fine — give each its own name and path:
+Multiple secrets per user are fine — give each its own prefixes:
 
 ```bash
-sudo howdy-tpm-enroll --name ssh-key --cred /etc/howdy-tpm/ssh.cred
+sudo howdy-tpm-enroll -u alice --name-prefix ssh- --cred-prefix /etc/howdy-tpm/ssh-
 ```
 
 ## Wire it into PAM
@@ -161,9 +171,15 @@ resolved.
 
 | option | default | meaning |
 |---|---|---|
-| `cred=PATH` | `/etc/howdy-tpm/secret.cred` | sealed credential |
-| `name=NAME` | `howdy-tpm` | credential name (must match enrolment) |
+| `cred_prefix=PREFIX` | `/etc/howdy-tpm/users/` | sealed credential prefix (`<prefix><uid>.cred`) |
+| `name_prefix=PREFIX` | `howdy-tpm-` | credential name prefix (`<prefix><uid>`, must match enrolment) |
+| `allow_root` | off | allow uid 0 to use a sealed credential (disabled by default) |
 | `debug` | off | log decisions to syslog — never the secret |
+
+If users on the same machine run different desktop environments (e.g. one uses
+GNOME Keyring and another uses KWallet), both `pam_gnome_keyring.so` and
+`pam_kwallet5.so` can be listed as `optional` in the PAM stack. Unenrolled users
+simply have no `<uid>.cred` file and fall back cleanly to normal prompting.
 
 ---
 
@@ -206,10 +222,17 @@ authentication.
 normally by `pam_unix` on the password path — it does nothing. One placement
 therefore serves both paths without knowing which ran.
 
-**It refuses an unsafe credential.** Not root-owned, or any group/other
-permission bits, and it declines and logs. The file's contents become an
-authentication token downstream; if a non-root user can write it, that user
-chooses your wallet password.
+**It refuses an unsafe credential.** If the parent directory or credential file
+is a symlink, not root-owned, or has group/other permissions (`cred` must be
+`0600`, parent must not be group/other writable), it declines and logs. The
+file's contents become an authentication token downstream; if a non-root user
+can write or swap it, that user chooses your wallet password.
+
+**It isolates users by numeric UID.** `PAM_USER` is validated against the
+system's login name limit (`sysconf(_SC_LOGIN_NAME_MAX)`), resolved to `uid_t`
+via `getpwnam_r`, and refused if `uid == 0` without `allow_root`. Every user
+maps to `<cred_prefix><uid>.cred` and `<name_prefix><uid>`, preventing
+cross-user blob swapping or username-related path issues.
 
 **It strips exactly one trailing newline.** `systemd-creds` is byte-exact, so a
 credential sealed with `echo` carries a `\n` that would travel into
@@ -232,8 +255,9 @@ That is the entire security value, and the entire risk.
 
 **Write down whatever you seal and keep it somewhere that is not this laptop.**
 
-`sudo howdy-tpm-enroll --show` reports whether the credential still unseals, so
-you can find out deliberately rather than at a login screen.
+`sudo howdy-tpm-enroll --show -u "$USER"` reports whether the credential still
+unseals, and `sudo howdy-tpm-enroll --list` checks all enrolled users, so you can
+find out deliberately rather than at a login screen.
 
 ---
 

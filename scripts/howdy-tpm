@@ -2,9 +2,10 @@
 # ===========================================================================
 # howdy-tpm — doctor / test / status for pam_howdy_tpm
 #
-#   sudo howdy-tpm doctor    inspect THIS machine, print the exact PAM lines
-#   sudo howdy-tpm test      verify the stack without rebooting
-#   sudo howdy-tpm status    is a credential enrolled? (never prints it)
+#   sudo howdy-tpm doctor [-u USER | -U UID] [--cred-prefix P] [--name-prefix P]
+#   sudo howdy-tpm test   [-u USER | -U UID] [service]
+#   sudo howdy-tpm test   --show-stack [service]
+#   sudo howdy-tpm status [-u USER | -U UID] [--cred-prefix P] [--name-prefix P]
 #
 # `doctor` exists because three things are guessed wrong nearly every time,
 # and each fails silently:
@@ -22,8 +23,15 @@
 # ===========================================================================
 set -uo pipefail
 
-CRED=${HOWDY_TPM_CRED:-/etc/howdy-tpm/secret.cred}
-NAME=${HOWDY_TPM_NAME:-howdy-tpm}
+DEFAULT_CRED_PREFIX="/etc/howdy-tpm/users/"
+DEFAULT_NAME_PREFIX="howdy-tpm-"
+CRED_PREFIX="$DEFAULT_CRED_PREFIX"
+NAME_PREFIX="$DEFAULT_NAME_PREFIX"
+
+OPT_USER=""
+OPT_UID=""
+HAS_USER=0
+HAS_UID=0
 
 b(){ printf '\n\033[1m%s\033[0m\n' "$*"; }
 ok(){ printf '  \033[32m✓\033[0m %s\n' "$*"; }
@@ -33,23 +41,127 @@ i_(){ printf '    %s\n' "$*"; }
 
 need_root(){ [[ $EUID -eq 0 ]] || { echo "run as root: sudo $0 $*"; exit 1; }; }
 
+die_usage(){ echo "$*" >&2; exit 2; }
+
+need_arg(){
+  local opt=$1 cnt=$2
+  [[ $cnt -ge 2 ]] || die_usage "option $opt requires an argument"
+}
+
+validate_prefixes(){
+  [[ -n $CRED_PREFIX && ${CRED_PREFIX:0:1} == / ]] \
+    || die_usage "invalid --cred-prefix (must be a non-empty absolute path)"
+  [[ "/$CRED_PREFIX/" != *"/../"* ]] \
+    || die_usage "invalid --cred-prefix (must not contain '..' segment)"
+  [[ -n $NAME_PREFIX ]] \
+    || die_usage "invalid --name-prefix (must be non-empty)"
+  [[ $NAME_PREFIX != */* && ! $NAME_PREFIX =~ [[:space:][:cntrl:]] ]] \
+    || die_usage "invalid --name-prefix (contains disallowed characters)"
+}
+
+login_name_max_chars(){
+  local m
+  m=$(getconf LOGIN_NAME_MAX 2>/dev/null || echo 256)
+  [[ $m =~ ^[0-9]+$ && $m -gt 1 ]] || m=256
+  printf '%s' "$((m - 1))"
+}
+
+# Resolve -u/--user or -U/--uid strictly into TARGET_USER and TARGET_UID.
+resolve_explicit_target(){
+  local max_len entry resolved_name resolved_uid
+  if [[ $HAS_USER -eq 1 && $HAS_UID -eq 1 ]]; then
+    die_usage "cannot use both -u/--user and -U/--uid"
+  fi
+  if [[ $HAS_USER -eq 1 ]]; then
+    max_len=$(login_name_max_chars)
+    [[ -n $OPT_USER && ${#OPT_USER} -le $max_len ]] \
+      || die_usage "invalid username length (max $max_len chars)"
+    [[ $OPT_USER != */* && ! $OPT_USER =~ [[:cntrl:]] ]] \
+      || die_usage "invalid username: $OPT_USER"
+    entry=$(getent passwd -- "$OPT_USER" 2>/dev/null || true)
+    [[ -n $entry ]] || { echo "unknown user: $OPT_USER" >&2; exit 1; }
+    resolved_name=${entry%%:*}
+    [[ $resolved_name == "$OPT_USER" ]] \
+      || die_usage "-u/--user requires a username (use -U/--uid for numeric UID)"
+    TARGET_USER=$resolved_name
+    TARGET_UID=$(printf '%s' "$entry" | cut -d: -f3)
+  elif [[ $HAS_UID -eq 1 ]]; then
+    [[ $OPT_UID =~ ^[0-9]+$ ]] \
+      || die_usage "-U/--uid requires a non-negative integer UID"
+    entry=$(getent passwd "$OPT_UID" 2>/dev/null || true)
+    [[ -n $entry ]] || { echo "unknown uid: $OPT_UID" >&2; exit 1; }
+    resolved_uid=$(printf '%s' "$entry" | cut -d: -f3)
+    [[ $resolved_uid == "$OPT_UID" ]] || { echo "unknown uid: $OPT_UID" >&2; exit 1; }
+    TARGET_USER=${entry%%:*}
+    TARGET_UID=$resolved_uid
+  fi
+}
+
 # Which user is actually logged in graphically -- their session owns the
 # keyring daemon, and running these checks against root's session finds
 # nothing and reports a false negative.
-target_user(){
+detect_active_user(){
   local u
   u=$(loginctl list-sessions --no-legend 2>/dev/null \
       | awk '$3!="root" && $3!="" {print $3; exit}')
   [[ -n ${u:-} ]] || u=${SUDO_USER:-}
+  [[ ${u:-} != root ]] || u=""
   printf '%s' "$u"
 }
 
+parse_common_flags(){
+  REST_ARGS=()
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      -u|--user)
+        need_arg "$1" $#
+        [[ $HAS_UID -eq 0 ]] || die_usage "cannot use both -u/--user and -U/--uid"
+        OPT_USER=$2; HAS_USER=1; shift 2 ;;
+      -U|--uid)
+        need_arg "$1" $#
+        [[ $HAS_USER -eq 0 ]] || die_usage "cannot use both -u/--user and -U/--uid"
+        OPT_UID=$2; HAS_UID=1; shift 2 ;;
+      --cred-prefix)
+        need_arg "$1" $#
+        CRED_PREFIX=$2; shift 2 ;;
+      --name-prefix)
+        need_arg "$1" $#
+        NAME_PREFIX=$2; shift 2 ;;
+      --) shift; REST_ARGS+=("$@"); break ;;
+      *) REST_ARGS+=("$1"); shift ;;
+    esac
+  done
+  validate_prefixes
+}
+
 doctor(){
+  parse_common_flags "$@"
+  [[ ${#REST_ARGS[@]} -eq 0 ]] || die_usage "unexpected argument: ${REST_ARGS[0]}"
   need_root doctor
-  local u uid
-  u=$(target_user); uid=$(id -u "$u" 2>/dev/null || echo "")
+
+  local u="" uid=""
+  if [[ $HAS_USER -eq 1 || $HAS_UID -eq 1 ]]; then
+    resolve_explicit_target
+    u=$TARGET_USER
+    uid=$TARGET_UID
+  else
+    u=$(detect_active_user)
+    if [[ -n $u ]]; then
+      uid=$(id -u "$u" 2>/dev/null || echo "")
+    fi
+  fi
+
   b "Machine"
-  i_ "user            ${u:-<none found>}"
+  if [[ -n $u ]]; then
+    i_ "target user     $u (uid $uid)"
+  else
+    i_ "target user     <none found> (pass -u <user> or -U <uid>)"
+  fi
+
+  local active_users
+  active_users=$(loginctl list-sessions --no-legend 2>/dev/null \
+                 | awk '$3!="root" && $3!="" {print $3}' | sort -u | tr '\n' ' ')
+  [[ -n ${active_users:-} ]] && i_ "active users    $active_users"
 
   b "TPM"
   if systemd-analyze has-tpm2 >/dev/null 2>&1; then
@@ -59,20 +171,24 @@ doctor(){
   fi
 
   b "Which keyring actually holds your secrets"
-  local owner comm=""
-  owner=$(sudo -u "$u" XDG_RUNTIME_DIR="/run/user/$uid" busctl --user call \
-          org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
-          GetNameOwner s org.freedesktop.secrets 2>/dev/null \
-          | awk '{print $2}' | tr -d '"')
-  if [[ -n ${owner:-} ]]; then
-    comm=$(sudo -u "$u" XDG_RUNTIME_DIR="/run/user/$uid" busctl --user status "$owner" 2>/dev/null \
-           | sed -n 's/^Comm=//p')
-    ok "org.freedesktop.secrets is owned by: ${comm:-$owner}"
+  local owner="" comm=""
+  if [[ -n $u && -n $uid && -d "/run/user/$uid" ]]; then
+    owner=$(sudo -u "$u" XDG_RUNTIME_DIR="/run/user/$uid" busctl --user call \
+            org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus \
+            GetNameOwner s org.freedesktop.secrets 2>/dev/null \
+            | awk '{print $2}' | tr -d '"')
+    if [[ -n ${owner:-} ]]; then
+      comm=$(sudo -u "$u" XDG_RUNTIME_DIR="/run/user/$uid" busctl --user status "$owner" 2>/dev/null \
+             | sed -n 's/^Comm=//p')
+      ok "org.freedesktop.secrets is owned by: ${comm:-$owner}"
+    else
+      hm "nothing owns org.freedesktop.secrets right now for $u"
+    fi
+    pgrep -u "$u" -x kwalletd6 >/dev/null 2>&1 && i_ "kwalletd6 is also running"
+    pgrep -u "$u" -x gnome-keyring-d >/dev/null 2>&1 && i_ "gnome-keyring-daemon is also running"
   else
-    hm "nothing owns org.freedesktop.secrets right now"
+    hm "no active /run/user runtime dir for target user; skipping live D-Bus check"
   fi
-  pgrep -u "$u" -x kwalletd6 >/dev/null 2>&1 && i_ "kwalletd6 is also running"
-  pgrep -u "$u" -x gnome-keyring-d >/dev/null 2>&1 && i_ "gnome-keyring-daemon is also running"
 
   local consumer pwkind
   case "${comm:-}" in
@@ -82,6 +198,7 @@ doctor(){
   esac
   i_ "-> consumer module: $consumer"
   i_ "-> seal $pwkind"
+  i_ "   (multi-user tip: if different users use GNOME and KDE, both optional keyring lines can coexist)"
 
   b "Which PAM service your greeter uses"
   local dm svc="login"
@@ -103,23 +220,44 @@ doctor(){
 
   b "pam_howdy_tpm"
   [[ -e /usr/lib/security/pam_howdy_tpm.so ]] && ok "module installed" || no "module NOT installed"
-  if [[ -f $CRED ]]; then
-    if systemd-creds decrypt --name="$NAME" "$CRED" - >/dev/null 2>&1; then
-      ok "credential enrolled and unseals"
+
+  if [[ -n $uid ]]; then
+    local cred="${CRED_PREFIX}${uid}.cred"
+    local cname="${NAME_PREFIX}${uid}"
+    if [[ -f $cred ]]; then
+      if systemd-creds decrypt --name="$cname" -- "$cred" - >/dev/null 2>&1; then
+        ok "credential for $u (uid $uid) enrolled and unseals"
+      else
+        no "credential for $u (uid $uid) exists at $cred but does NOT unseal"
+      fi
     else
-      no "credential exists but does NOT unseal (TPM cleared? wrong --name?)"
+      hm "no credential for $u (uid $uid) -- run: sudo howdy-tpm-enroll -u $u"
     fi
-  else
-    hm "no credential yet -- run: sudo howdy-tpm-enroll"
   fi
+
+  local enrolled_cnt=0 f rest uid_part
+  shopt -s nullglob
+  for f in "${CRED_PREFIX}"*.cred; do
+    rest=${f#"$CRED_PREFIX"}
+    uid_part=${rest%.cred}
+    [[ $uid_part =~ ^[0-9]+$ ]] && ((enrolled_cnt++)) || true
+  done
+  shopt -u nullglob
+  i_ "enrolled credentials under ${CRED_PREFIX}: $enrolled_cnt"
+
   grep -rqs 'pam_howdy_tpm' /etc/pam.d/ && ok "referenced in a PAM stack" \
     || hm "not in any PAM stack yet"
+
+  local mod_line="    auth       optional      pam_howdy_tpm.so"
+  if [[ $CRED_PREFIX != "$DEFAULT_CRED_PREFIX" || $NAME_PREFIX != "$DEFAULT_NAME_PREFIX" ]]; then
+    mod_line+=" cred_prefix=$CRED_PREFIX name_prefix=$NAME_PREFIX"
+  fi
 
   b "Add these lines"
   i_ "In /etc/pam.d/system-auth, at pam_howdy's success= TARGET"
   i_ "(run: howdy-tpm test --show-stack $svc  to see where that lands):"
   i_ ""
-  i_ "    auth       optional      pam_howdy_tpm.so"
+  i_ "$mod_line"
   i_ ""
   i_ "In /etc/pam.d/$svc, AFTER the include:"
   i_ ""
@@ -162,31 +300,89 @@ PY
 }
 
 run_test(){
+  parse_common_flags "$@"
+  if [[ ${REST_ARGS[0]:-} == --show-stack ]]; then
+    show_stack "${REST_ARGS[1]:-login}"
+    return 0
+  fi
+
   need_root test
-  local u; u=$(target_user)
-  if [[ ${1:-} == --show-stack ]]; then show_stack "${2:-login}"; return 0; fi
+  local u=""
+  if [[ $HAS_USER -eq 1 || $HAS_UID -eq 1 ]]; then
+    resolve_explicit_target
+    u=$TARGET_USER
+  else
+    u=$(detect_active_user)
+    [[ -n $u ]] || die_usage "no active user found; specify -u <username> or -U <uid>"
+  fi
+
   command -v pamtest >/dev/null 2>&1 || {
     hm "pamtest not installed -- build it: gcc -o /usr/local/bin/pamtest tests/pamtest.c -lpam"
     return 1; }
-  b "PAM test (answers no prompts -- a stack needing a password will fail)"
-  pamtest "${1:-login}" "$u"
+  b "PAM test for $u (answers no prompts -- a stack needing a password will fail)"
+  pamtest "${REST_ARGS[0]:-login}" "$u"
   echo
   hm "failed attempts count toward faillock:  faillock --user $u --reset"
 }
 
-status(){
-  need_root status
-  [[ -f $CRED ]] || { no "no credential at $CRED"; exit 1; }
-  printf '  %s  %s  %s bytes\n' "$CRED" "$(stat -c '%U:%G %a' "$CRED")" "$(stat -c %s "$CRED")"
+check_one_status(){
+  local uid=$1 cred=$2
+  local cname="${NAME_PREFIX}${uid}"
+  local p_entry uname n
+  p_entry=$(getent passwd "$uid" 2>/dev/null || true)
+  uname=${p_entry%%:*}
+  [[ -n $uname ]] || uname="<deleted>"
+
+  printf '  uid %-6s (%s)\n' "$uid" "$uname"
+  printf '    %s  %s  %s bytes\n' "$cred" "$(stat -c '%U:%G %a' "$cred")" "$(stat -c %s "$cred")"
   # Length only -- the value never reaches a terminal or a log.
-  local n
-  n=$(systemd-creds decrypt --name="$NAME" "$CRED" - 2>/dev/null | wc -c)
-  [[ ${n:-0} -gt 0 ]] && ok "unseals ($n bytes)" || no "does NOT unseal"
+  if n=$(systemd-creds decrypt --name="$cname" -- "$cred" - 2>/dev/null | wc -c) && [[ ${n:-0} -gt 0 ]]; then
+    ok "unseals ($n bytes)"
+    return 0
+  else
+    no "does NOT unseal"
+    return 1
+  fi
+}
+
+status(){
+  parse_common_flags "$@"
+  [[ ${#REST_ARGS[@]} -eq 0 ]] || die_usage "unexpected argument: ${REST_ARGS[0]}"
+  need_root status
+
+  if [[ $HAS_USER -eq 1 || $HAS_UID -eq 1 ]]; then
+    resolve_explicit_target
+    local cred="${CRED_PREFIX}${TARGET_UID}.cred"
+    [[ -f $cred ]] || { no "no credential for $TARGET_USER (uid $TARGET_UID) at $cred"; exit 1; }
+    check_one_status "$TARGET_UID" "$cred"
+    exit $?
+  fi
+
+  shopt -s nullglob
+  local entries=() f rest uid_part
+  for f in "${CRED_PREFIX}"*.cred; do
+    rest=${f#"$CRED_PREFIX"}
+    uid_part=${rest%.cred}
+    [[ $uid_part =~ ^[0-9]+$ ]] || continue
+    entries+=("$uid_part:$f")
+  done
+  shopt -u nullglob
+
+  if [[ ${#entries[@]} -eq 0 ]]; then
+    no "no credentials matching ${CRED_PREFIX}<uid>.cred"
+    exit 1
+  fi
+
+  local rc=0
+  while IFS=: read -r uid_part f; do
+    check_one_status "$uid_part" "$f" || rc=1
+  done < <(printf '%s\n' "${entries[@]}" | sort -t: -k1,1n)
+  exit "$rc"
 }
 
 case "${1:-}" in
-  doctor) doctor ;;
+  doctor) shift; doctor "$@" ;;
   test)   shift; run_test "$@" ;;
-  status) status ;;
-  *) sed -n '2,20p' "$0" | sed 's/^# \?//' ;;
+  status) shift; status "$@" ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \?//' ;;
 esac

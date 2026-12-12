@@ -42,15 +42,15 @@ make
 install -Dm755 pam_howdy_tpm.so "$SECDIR/pam_howdy_tpm.so"
 install -Dm755 scripts/howdy-tpm-enroll "$PREFIX/bin/howdy-tpm-enroll"
 install -Dm755 scripts/howdy-tpm "$PREFIX/bin/howdy-tpm"
-install -dm700 /etc/howdy-tpm
+install -dm700 /etc/howdy-tpm /etc/howdy-tpm/users
 
 cat <<'MSG'
 
 Installed. Nothing is active yet -- the module is not in any PAM stack.
 
 Next:
-  1. sudo howdy-tpm doctor     what to add, and where, for THIS machine
-  2. sudo howdy-tpm-enroll     seal the secret
+  1. sudo howdy-tpm doctor               what to add, and where, for THIS machine
+  2. sudo howdy-tpm-enroll -u <user>     seal the secret for a user
   3. add the lines doctor printed
-  4. sudo howdy-tpm test       verify WITHOUT rebooting
+  4. sudo howdy-tpm test -u <user>       verify WITHOUT rebooting
 MSG

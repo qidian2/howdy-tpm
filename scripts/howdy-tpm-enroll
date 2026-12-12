@@ -1,12 +1,17 @@
 #!/bin/bash
 # ===========================================================================
-# howdy-tpm-enroll — seal a secret to the TPM for release on face auth
+# howdy-tpm-enroll — seal a per-user secret to the TPM for release on face auth
 #
-#   sudo howdy-tpm-enroll                 # prompt, seal to the default path
-#   sudo howdy-tpm-enroll --name mywallet --cred /etc/howdy-tpm/other.cred
-#   sudo howdy-tpm-enroll --show          # what is enrolled (never the secret)
-#   sudo howdy-tpm-enroll --remove        # delete the sealed credential
-#   sudo howdy-tpm-enroll --pcrs 7        # additionally bind to PCR 7
+#   sudo howdy-tpm-enroll -u alice                # seal for user alice
+#   sudo howdy-tpm-enroll -U 1000                 # seal for uid 1000
+#   sudo howdy-tpm-enroll --list                  # list all enrolled users
+#   sudo howdy-tpm-enroll --show -u alice         # status for alice (never secret)
+#   sudo howdy-tpm-enroll --remove -u alice       # delete alice's credential
+#   sudo howdy-tpm-enroll -u alice --pcrs 7       # additionally bind to PCR 7
+#   sudo howdy-tpm-enroll -u alice --name-prefix ssh- --cred-prefix /etc/howdy-tpm/ssh-
+#
+# -u/--user accepts a username and -U/--uid accepts a numeric UID; they are
+# mutually exclusive. If neither is given, defaults to $SUDO_USER (non-root).
 #
 # The secret is read from a hidden prompt, piped straight to systemd-creds,
 # and never written anywhere in plaintext -- not to a file, not to argv, not
@@ -24,22 +29,133 @@
 # ===========================================================================
 set -euo pipefail
 
-CRED=/etc/howdy-tpm/secret.cred
-NAME=howdy-tpm
+CRED_PREFIX="/etc/howdy-tpm/users/"
+NAME_PREFIX="howdy-tpm-"
 PCRS=""
 ACTION=enroll
+OPT_USER=""
+OPT_UID=""
+HAS_USER=0
+HAS_UID=0
+
+die_usage() {
+	echo "$*" >&2
+	exit 2
+}
+
+need_arg() {
+	local opt=$1 cnt=$2
+	[[ $cnt -ge 2 ]] || die_usage "option $opt requires an argument"
+}
+
+validate_prefixes() {
+	[[ -n $CRED_PREFIX && ${CRED_PREFIX:0:1} == / ]] \
+		|| die_usage "invalid --cred-prefix (must be a non-empty absolute path)"
+	[[ "/$CRED_PREFIX/" != *"/../"* ]] \
+		|| die_usage "invalid --cred-prefix (must not contain '..' segment)"
+	[[ -n $NAME_PREFIX ]] \
+		|| die_usage "invalid --name-prefix (must be non-empty)"
+	[[ $NAME_PREFIX != */* && ! $NAME_PREFIX =~ [[:space:][:cntrl:]] ]] \
+		|| die_usage "invalid --name-prefix (contains disallowed characters)"
+}
+
+login_name_max_chars() {
+	local m
+	m=$(getconf LOGIN_NAME_MAX 2>/dev/null || echo 256)
+	[[ $m =~ ^[0-9]+$ && $m -gt 1 ]] || m=256
+	printf '%s' "$((m - 1))"
+}
+
+resolve_target() {
+	local allow_missing_uid=${1:-0}
+	local max_len entry resolved_name resolved_uid
+
+	if [[ $HAS_USER -eq 1 && $HAS_UID -eq 1 ]]; then
+		die_usage "cannot use both -u/--user and -U/--uid"
+	fi
+
+	if [[ $HAS_USER -eq 0 && $HAS_UID -eq 0 ]]; then
+		if [[ -n ${SUDO_USER:-} && ${SUDO_USER} != root ]]; then
+			OPT_USER=$SUDO_USER
+			HAS_USER=1
+		else
+			die_usage "specify -u <username> or -U <uid> (will not default to root)"
+		fi
+	fi
+
+	if [[ $HAS_USER -eq 1 ]]; then
+		max_len=$(login_name_max_chars)
+		[[ -n $OPT_USER && ${#OPT_USER} -le $max_len ]] \
+			|| die_usage "invalid username length (max $max_len chars)"
+		[[ $OPT_USER != */* && ! $OPT_USER =~ [[:cntrl:]] ]] \
+			|| die_usage "invalid username: $OPT_USER"
+		entry=$(getent passwd -- "$OPT_USER" 2>/dev/null || true)
+		[[ -n $entry ]] || { echo "unknown user: $OPT_USER" >&2; exit 1; }
+		resolved_name=${entry%%:*}
+		[[ $resolved_name == "$OPT_USER" ]] \
+			|| die_usage "-u/--user requires a username (use -U/--uid for numeric UID)"
+		TARGET_USER=$resolved_name
+		TARGET_UID=$(printf '%s' "$entry" | cut -d: -f3)
+	else
+		[[ $OPT_UID =~ ^[0-9]+$ ]] \
+			|| die_usage "-U/--uid requires a non-negative integer UID"
+		entry=$(getent passwd "$OPT_UID" 2>/dev/null || true)
+		if [[ -n $entry ]]; then
+			resolved_uid=$(printf '%s' "$entry" | cut -d: -f3)
+			if [[ $resolved_uid == "$OPT_UID" ]]; then
+				TARGET_USER=${entry%%:*}
+				TARGET_UID=$resolved_uid
+			else
+				entry=""
+			fi
+		fi
+		if [[ -z $entry ]]; then
+			if [[ $allow_missing_uid -eq 1 ]]; then
+				TARGET_USER="<unknown>"
+				TARGET_UID=$OPT_UID
+			else
+				echo "unknown uid: $OPT_UID" >&2
+				exit 1
+			fi
+		fi
+	fi
+
+	CRED="${CRED_PREFIX}${TARGET_UID}.cred"
+	NAME="${NAME_PREFIX}${TARGET_UID}"
+	if [[ ${#NAME} -gt 255 ]]; then
+		echo "resolved credential name exceeds 255 chars: $NAME" >&2
+		exit 1
+	fi
+}
 
 while [[ $# -gt 0 ]]; do
 	case $1 in
-		--cred)   CRED=$2; shift 2 ;;
-		--name)   NAME=$2; shift 2 ;;
-		--pcrs)   PCRS=$2; shift 2 ;;
+		-u|--user)
+			need_arg "$1" $#
+			[[ $HAS_UID -eq 0 ]] || die_usage "cannot use both -u/--user and -U/--uid"
+			OPT_USER=$2; HAS_USER=1; shift 2 ;;
+		-U|--uid)
+			need_arg "$1" $#
+			[[ $HAS_USER -eq 0 ]] || die_usage "cannot use both -u/--user and -U/--uid"
+			OPT_UID=$2; HAS_UID=1; shift 2 ;;
+		--cred-prefix)
+			need_arg "$1" $#
+			CRED_PREFIX=$2; shift 2 ;;
+		--name-prefix)
+			need_arg "$1" $#
+			NAME_PREFIX=$2; shift 2 ;;
+		--pcrs)
+			need_arg "$1" $#
+			PCRS=$2; shift 2 ;;
 		--show)   ACTION=show; shift ;;
 		--remove) ACTION=remove; shift ;;
-		-h|--help) sed -n '2,26p' "$0" | sed 's/^# \?//'; exit 0 ;;
-		*) echo "unknown option: $1" >&2; exit 2 ;;
+		--list)   ACTION=list; shift ;;
+		-h|--help) sed -n '2,29p' "$0" | sed 's/^# \?//'; exit 0 ;;
+		*) die_usage "unknown option: $1" ;;
 	esac
 done
+
+validate_prefixes
 
 [[ $EUID -eq 0 ]] || { echo "run as root: sudo $0 $*" >&2; exit 1; }
 
@@ -47,8 +163,42 @@ command -v systemd-creds >/dev/null 2>&1 || {
 	echo "systemd-creds not found (needs systemd with TPM2 support)" >&2; exit 1; }
 
 case $ACTION in
+list)
+	[[ $HAS_USER -eq 0 && $HAS_UID -eq 0 ]] \
+		|| die_usage "--list cannot be combined with -u/--user or -U/--uid"
+	shopt -s nullglob
+	entries=()
+	for f in "${CRED_PREFIX}"*.cred; do
+		rest=${f#"$CRED_PREFIX"}
+		uid_part=${rest%.cred}
+		[[ $uid_part =~ ^[0-9]+$ ]] || continue
+		entries+=("$uid_part:$f")
+	done
+	shopt -u nullglob
+	if [[ ${#entries[@]} -eq 0 ]]; then
+		echo "no credentials matching ${CRED_PREFIX}<uid>.cred"
+		exit 0
+	fi
+	printf '%-8s %-20s %-14s %-7s %-6s %s\n' "UID" "USER" "PERMS" "SIZE" "UNSEAL" "PATH"
+	while IFS=: read -r uid_part f; do
+		p_entry=$(getent passwd "$uid_part" 2>/dev/null || true)
+		uname=${p_entry%%:*}
+		[[ -n $uname ]] || uname="<deleted>"
+		perms=$(stat -c '%U:%G %a' "$f")
+		sz=$(stat -c '%s' "$f")
+		cname="${NAME_PREFIX}${uid_part}"
+		if systemd-creds decrypt --name="$cname" -- "$f" - >/dev/null 2>&1; then
+			ok="yes"
+		else
+			ok="NO"
+		fi
+		printf '%-8s %-20s %-14s %-7s %-6s %s\n' "$uid_part" "$uname" "$perms" "${sz}B" "$ok" "$f"
+	done < <(printf '%s\n' "${entries[@]}" | sort -t: -k1,1n)
+	exit 0 ;;
 show)
+	resolve_target 0
 	if [[ -f $CRED ]]; then
+		printf 'user       : %s (uid %s)\n' "$TARGET_USER" "$TARGET_UID"
 		printf 'credential : %s\n' "$CRED"
 		printf 'name       : %s\n' "$NAME"
 		printf 'perms      : %s\n' "$(stat -c '%U:%G %a' "$CRED")"
@@ -57,41 +207,50 @@ show)
 		# Prove it still unseals WITHOUT printing it. If a firmware update
 		# has cleared the TPM this is how you find out deliberately, rather
 		# than by being locked out of your wallet one morning.
-		if systemd-creds decrypt --name="$NAME" "$CRED" - >/dev/null 2>&1; then
+		if systemd-creds decrypt --name="$NAME" -- "$CRED" - >/dev/null 2>&1; then
 			printf 'unseals    : yes\n'
 		else
 			printf 'unseals    : NO -- TPM state has changed since sealing\n'
 			exit 1
 		fi
 	else
-		printf 'no credential at %s\n' "$CRED"
+		printf 'no credential for %s (uid %s) at %s\n' "$TARGET_USER" "$TARGET_UID" "$CRED"
 		exit 1
 	fi
 	exit 0 ;;
 remove)
-	rm -f -- "$CRED" && echo "removed $CRED"
-	echo "PAM will fall back to prompting for a password."
+	resolve_target 1
+	if [[ -e $CRED || -L $CRED ]]; then
+		rm -f -- "$CRED"
+		echo "removed $CRED (uid $TARGET_UID)"
+		echo "PAM will fall back to prompting for a password."
+	else
+		echo "no credential at $CRED"
+		exit 1
+	fi
 	exit 0 ;;
 esac
 
 # --- enrol ------------------------------------------------------------------
+
+resolve_target 0
 
 if ! systemd-analyze has-tpm2 >/dev/null 2>&1; then
 	echo "This system reports no usable TPM2. Run 'systemd-analyze has-tpm2' to see what is missing." >&2
 	exit 1
 fi
 
-cat <<'EOF'
+cat <<EOF
 
-  Seal a secret to this machine's TPM.
+  Seal a secret to this machine's TPM for $TARGET_USER (uid $TARGET_UID).
 
-  Typically your KDE Wallet password -- the one you are asked for after
-  logging in. Once sealed, PAM releases it automatically when Howdy
+  Typically your KDE Wallet or account password -- the one you are asked for
+  after logging in. Once sealed, PAM releases it automatically when Howdy
   recognises your face, and you stop being asked.
 
 EOF
 
-if [[ -f $CRED ]]; then
+if [[ -e $CRED || -L $CRED ]]; then
 	printf '  A credential already exists at %s\n' "$CRED"
 	read -rp "  Replace it? [y/N] " ans
 	[[ ${ans,,} == y* ]] || { echo "  unchanged"; exit 0; }
@@ -120,7 +279,12 @@ if [[ -z $SECRET ]]; then
 	exit 1
 fi
 
-install -dm700 "$(dirname "$CRED")"
+parent_dir=$(dirname "$CRED")
+grand_dir=$(dirname "$parent_dir")
+if [[ $grand_dir == /etc/howdy-tpm ]]; then
+	install -dm700 /etc/howdy-tpm
+fi
+install -dm700 "$parent_dir"
 
 ARGS=(encrypt --with-key=tpm2 --name="$NAME")
 [[ -n $PCRS ]] && ARGS+=(--tpm2-pcrs="$PCRS")
@@ -128,7 +292,7 @@ ARGS=(encrypt --with-key=tpm2 --name="$NAME")
 # printf '%s' NOT echo: echo appends a newline, systemd-creds is byte-exact,
 # and the newline would travel all the way into PAM_AUTHTOK and make every
 # unlock fail while looking exactly like a wrong password.
-if ! printf '%s' "$SECRET" | systemd-creds "${ARGS[@]}" - "$CRED" 2>/dev/null; then
+if ! printf '%s' "$SECRET" | systemd-creds "${ARGS[@]}" -- - "$CRED" 2>/dev/null; then
 	unset SECRET
 	echo "  Sealing failed. Nothing was written." >&2
 	exit 1
@@ -140,21 +304,21 @@ chmod 600 "$CRED"
 
 # Read it back before claiming success. A credential that seals but does not
 # unseal is worse than none: you would find out at the login screen.
-if ! systemd-creds decrypt --name="$NAME" "$CRED" - >/dev/null 2>&1; then
+if ! systemd-creds decrypt --name="$NAME" -- "$CRED" - >/dev/null 2>&1; then
 	rm -f -- "$CRED"
 	echo "  Sealed, but could not read it back. Removed it rather than leave you a broken credential." >&2
 	exit 1
 fi
 
 cat <<EOF
-  Sealed to $CRED (root:root 600), verified readable.
+  Sealed to $CRED (name: $NAME, root:root 600), verified readable.
 EOF
 [[ -n $PCRS ]] && printf '  Bound to PCR(s) %s -- a firmware or Secure Boot change will invalidate it.\n' "$PCRS"
 cat <<'EOF'
 
-  Next: add the module to your PAM stack. See README, or run
+  Next: if not already configured, inspect and wire the PAM stack:
 
-      sudo howdy-tpm-install
+      sudo howdy-tpm doctor
 
   ⚠ Write the secret down somewhere off this machine. If the TPM is ever
     cleared, this blob is unrecoverable and nothing here can bring it back.

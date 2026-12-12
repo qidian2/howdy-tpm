@@ -13,13 +13,21 @@ pam_howdy_tpm.so: src/pam_howdy_tpm.c
 install: pam_howdy_tpm.so
 	install -Dm755 pam_howdy_tpm.so $(DESTDIR)$(SECDIR)/pam_howdy_tpm.so
 	install -Dm755 scripts/howdy-tpm-enroll $(DESTDIR)$(PREFIX)/bin/howdy-tpm-enroll
+	install -Dm755 scripts/howdy-tpm $(DESTDIR)$(PREFIX)/bin/howdy-tpm
 	install -dm700 $(DESTDIR)/etc/howdy-tpm
+	install -dm700 $(DESTDIR)/etc/howdy-tpm/users
 
 uninstall:
 	rm -f $(DESTDIR)$(SECDIR)/pam_howdy_tpm.so
 	rm -f $(DESTDIR)$(PREFIX)/bin/howdy-tpm-enroll
+	rm -f $(DESTDIR)$(PREFIX)/bin/howdy-tpm
 
 clean:
-	rm -f pam_howdy_tpm.so
+	rm -f pam_howdy_tpm.so tests/test_pam
 
-.PHONY: all install uninstall clean
+test:
+	$(CC) -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -o tests/test_pam tests/test_pam.c
+	./tests/test_pam
+	bash tests/test_cli.sh
+
+.PHONY: all install uninstall clean test
