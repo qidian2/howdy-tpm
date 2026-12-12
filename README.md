@@ -132,6 +132,7 @@ success is reported.
 sudo howdy-tpm-enroll --list             # all enrolled users (never prints secrets)
 sudo howdy-tpm-enroll --show -u alice    # status for alice
 sudo howdy-tpm-enroll --remove -u alice  # delete alice's blob; PAM falls back to prompting
+sudo howdy-tpm-enroll --remove-all       # delete all blobs matching --cred-prefix (no prompt)
 sudo howdy-tpm-enroll -u alice --pcrs 7  # additionally bind to Secure Boot state
 ```
 

@@ -45,9 +45,20 @@ expect_fail "$ENROLL" --name-prefix "bad/name" -u "$SELF_USER"
 expect_fail "$CLI" status --cred-prefix relative/path/
 expect_fail "$STATUS" --name-prefix "bad name"
 
-# 4. --list cannot be combined with -u or -U
-expect_fail "$ENROLL" --list -u "$SELF_USER"
-expect_fail "$ENROLL" --list -U "$SELF_UID"
+# 4. --list and --remove-all cannot be combined with -u or -U (must fail with exit 2 and clear message)
+expect_usage_err() {
+	local rc=0
+	"$@" >/dev/null 2>"$TMPDIR/err.log" || rc=$?
+	if [[ $rc -ne 2 ]]; then
+		echo "FAIL: expected exit 2 for: $* (got $rc)" >&2
+		exit 1
+	fi
+}
+
+expect_usage_err "$ENROLL" --list -u "$SELF_USER"
+expect_usage_err "$ENROLL" --list -U "$SELF_UID"
+expect_usage_err "$ENROLL" --remove-all -u "$SELF_USER"
+expect_usage_err "$ENROLL" --remove-all -U "$SELF_UID"
 
 # 5. Strict separation: -u rejects numeric UID (unless literally a username), -U rejects username
 if [[ -z $(getent passwd -- "$SELF_UID" | awk -F: -v u="$SELF_UID" '$1==u {print $1}') ]]; then

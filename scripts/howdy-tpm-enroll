@@ -7,6 +7,7 @@
 #   sudo howdy-tpm-enroll --list                  # list all enrolled users
 #   sudo howdy-tpm-enroll --show -u alice         # status for alice (never secret)
 #   sudo howdy-tpm-enroll --remove -u alice       # delete alice's credential
+#   sudo howdy-tpm-enroll --remove-all            # delete all credentials (no prompt)
 #   sudo howdy-tpm-enroll -u alice --pcrs 7       # additionally bind to PCR 7
 #   sudo howdy-tpm-enroll -u alice --name-prefix ssh- --cred-prefix /etc/howdy-tpm/ssh-
 #
@@ -147,35 +148,44 @@ while [[ $# -gt 0 ]]; do
 		--pcrs)
 			need_arg "$1" $#
 			PCRS=$2; shift 2 ;;
-		--show)   ACTION=show; shift ;;
-		--remove) ACTION=remove; shift ;;
-		--list)   ACTION=list; shift ;;
-		-h|--help) sed -n '2,29p' "$0" | sed 's/^# \?//'; exit 0 ;;
+		--show)       ACTION=show; shift ;;
+		--remove)     ACTION=remove; shift ;;
+		--remove-all) ACTION=remove-all; shift ;;
+		--list)       ACTION=list; shift ;;
+		-h|--help) sed -n '2,30p' "$0" | sed 's/^# \?//'; exit 0 ;;
 		*) die_usage "unknown option: $1" ;;
 	esac
 done
 
 validate_prefixes
 
+if [[ $ACTION == list || $ACTION == remove-all ]]; then
+	[[ $HAS_USER -eq 0 && $HAS_UID -eq 0 ]] \
+		|| die_usage "--$ACTION cannot be combined with -u/--user or -U/--uid"
+fi
+
 [[ $EUID -eq 0 ]] || { echo "run as root: sudo $0 $*" >&2; exit 1; }
 
 command -v systemd-creds >/dev/null 2>&1 || {
 	echo "systemd-creds not found (needs systemd with TPM2 support)" >&2; exit 1; }
 
-case $ACTION in
-list)
-	[[ $HAS_USER -eq 0 && $HAS_UID -eq 0 ]] \
-		|| die_usage "--list cannot be combined with -u/--user or -U/--uid"
+collect_cred_entries() {
+	local f rest uid_part
+	CRED_ENTRIES=()
 	shopt -s nullglob
-	entries=()
 	for f in "${CRED_PREFIX}"*.cred; do
 		rest=${f#"$CRED_PREFIX"}
 		uid_part=${rest%.cred}
 		[[ $uid_part =~ ^[0-9]+$ ]] || continue
-		entries+=("$uid_part:$f")
+		CRED_ENTRIES+=("$uid_part:$f")
 	done
 	shopt -u nullglob
-	if [[ ${#entries[@]} -eq 0 ]]; then
+}
+
+case $ACTION in
+list)
+	collect_cred_entries
+	if [[ ${#CRED_ENTRIES[@]} -eq 0 ]]; then
 		echo "no credentials matching ${CRED_PREFIX}<uid>.cred"
 		exit 0
 	fi
@@ -193,7 +203,7 @@ list)
 			ok="NO"
 		fi
 		printf '%-8s %-20s %-14s %-7s %-6s %s\n' "$uid_part" "$uname" "$perms" "${sz}B" "$ok" "$f"
-	done < <(printf '%s\n' "${entries[@]}" | sort -t: -k1,1n)
+	done < <(printf '%s\n' "${CRED_ENTRIES[@]}" | sort -t: -k1,1n)
 	exit 0 ;;
 show)
 	resolve_target 0
@@ -228,6 +238,20 @@ remove)
 		echo "no credential at $CRED"
 		exit 1
 	fi
+	exit 0 ;;
+remove-all)
+	collect_cred_entries
+	if [[ ${#CRED_ENTRIES[@]} -eq 0 ]]; then
+		echo "no credentials matching ${CRED_PREFIX}<uid>.cred"
+		exit 0
+	fi
+	removed=0
+	while IFS=: read -r uid_part f; do
+		rm -f -- "$f"
+		echo "removed $f (uid $uid_part)"
+		((removed++)) || true
+	done < <(printf '%s\n' "${CRED_ENTRIES[@]}" | sort -t: -k1,1n)
+	echo "removed $removed credential(s). PAM will fall back to prompting for a password."
 	exit 0 ;;
 esac
 
